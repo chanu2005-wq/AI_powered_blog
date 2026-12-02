@@ -1,5 +1,19 @@
 import { GoogleGenAI } from "@google/genai";
 
+// Generation config for Gemini 4 Hydrogen.
+//
+// Notes from the official Gemini 4 Hydrogen documentation:
+// - Hydrogen ignores custom temperature / topP / topK sampling values.
+// - thinking_budget and thinking_level="MINIMAL" return HTTP 400.
+// - Supported thinking levels: LOW, MEDIUM, HIGH (default), XHIGH.
+// - maxOutputTokens caps the output (thinking + final response) for the request.
+const GENERATION_CONFIG = {
+  maxOutputTokens: 8192,
+  thinkingConfig: {
+    thinkingLevel: "HIGH",
+  },
+};
+
 // POST /api/ai/generate  (auth)
 export const generateBlogContent = async (req, res) => {
   try {
@@ -36,11 +50,19 @@ Return ONLY a valid JSON object (no markdown, no code fences) with exactly these
 }`;
 
     const result = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: prompt,
+      config: GENERATION_CONFIG,
     });
 
-    const text = result.text.trim();
+    const text = (result.text || "").trim();
+
+    if (!text) {
+      return res.status(500).json({
+        success: false,
+        message: "AI returned an empty response. Please try again.",
+      });
+    }
 
     // Strip markdown code fences if model adds them
     const jsonStr = text
@@ -69,13 +91,41 @@ Return ONLY a valid JSON object (no markdown, no code fences) with exactly these
     return res.json({ success: true, title, subTitle, description, category });
   } catch (error) {
     console.error("AI GENERATE ERROR:", error);
-    // Friendly messages for common Gemini errors
-    if (error.message?.includes("API_KEY_INVALID")) {
+    const status = error.status || error.statusCode || 500;
+    const message = error.message || "Unknown AI error";
+
+    // Invalid / missing API key (do not expose the key or raw error text)
+    if (
+      status === 401 ||
+      status === 403 ||
+      message.includes("API_KEY_INVALID") ||
+      message.includes("API key") ||
+      message.includes("authentication")
+    ) {
       return res
         .status(401)
         .json({ success: false, message: "Invalid Gemini API key" });
     }
-    if (error.message?.includes("QUOTA_EXCEEDED") || error.status === 429) {
+
+    // Model not available / not found
+    if (
+      status === 404 ||
+      (message.includes("model") && message.includes("not found"))
+    ) {
+      return res
+        .status(503)
+        .json({
+          success: false,
+          message: "AI model is not available. Please try again later.",
+        });
+    }
+
+    // Quota exceeded / rate limited (HTTP 429)
+    if (
+      status === 429 ||
+      message.includes("QUOTA_EXCEEDED") ||
+      message.includes("quota")
+    ) {
       return res
         .status(429)
         .json({
@@ -83,7 +133,14 @@ Return ONLY a valid JSON object (no markdown, no code fences) with exactly these
           message: "AI quota exceeded. Try again later.",
         });
     }
-    if (error.status === 503 || error.message?.includes("UNAVAILABLE") || error.message?.includes("high demand")) {
+
+    // Service unavailable / high demand
+    if (
+      status === 503 ||
+      message.includes("UNAVAILABLE") ||
+      message.includes("high demand") ||
+      message.includes("overloaded")
+    ) {
       return res
         .status(503)
         .json({
@@ -91,11 +148,26 @@ Return ONLY a valid JSON object (no markdown, no code fences) with exactly these
           message: "AI service is temporarily unavailable due to high demand. Please try again in a moment.",
         });
     }
+
+    // Network failure / request timeout (SDK error with no HTTP status)
+    if (status === 500) {
+      const isNetworkOrTimeout = /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ESOCKETTIMEOUT|network|timeout/i.test(message);
+      if (isNetworkOrTimeout) {
+        return res
+          .status(503)
+          .json({
+            success: false,
+            message: "Unable to reach the AI service. Please check your network and try again.",
+          });
+      }
+    }
+
+    // Unexpected / generic failure: do not leak internal details
     return res
       .status(500)
       .json({
         success: false,
-        message: "AI generation failed: " + error.message,
+        message: "AI generation failed. Please try again.",
       });
   }
 };
