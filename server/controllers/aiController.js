@@ -1,4 +1,4 @@
-const MODEL = "antdigital/lingdt-decision-fast-1.0:free";
+import main from "../configs/gemini.js";
 
 export const generateBlogContent = async (req, res) => {
   try {
@@ -12,11 +12,9 @@ export const generateBlogContent = async (req, res) => {
       });
     }
 
-    // 2. Validate OpenRouter API key
-    const apiKey = process.env.OPENROUTER_API_KEY;
-
-    if (!apiKey) {
-      console.error("OPENROUTER_API_KEY is missing.");
+    // 2. Validate API key
+    if (!process.env.GEMINI_API_KEY) {
+      console.error("GEMINI_API_KEY is missing.");
 
       return res.status(500).json({
         success: false,
@@ -44,93 +42,10 @@ The JSON must contain exactly these fields:
 }
 `;
 
-    // 4. Call OpenRouter API
-    const response = await fetch(
-      "https://openrouter.ai/api/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: MODEL,
-          messages: [
-            {
-              role: "user",
-              content: prompt,
-            },
-          ],
-        }),
-        signal: AbortSignal.timeout(60000),
-      },
-    );
+    // 4. Generate content using Gemini
+    const generatedText = await main(prompt);
 
-    const data = await response.json();
-
-    // 5. Handle API errors
-    if (!response.ok) {
-      const apiMessage = data.error?.message || "Unknown OpenRouter API error";
-
-      console.error("OPENROUTER API ERROR:", {
-        status: response.status,
-        message: apiMessage,
-      });
-
-      if (response.status === 401) {
-        return res.status(401).json({
-          success: false,
-          message: "OpenRouter authentication failed. Check your API key.",
-        });
-      }
-
-      if (response.status === 403) {
-        return res.status(403).json({
-          success: false,
-          message: "OpenRouter API permission denied.",
-        });
-      }
-
-      if (response.status === 429) {
-        return res.status(429).json({
-          success: false,
-          message: "OpenRouter rate limit exceeded. Try again later.",
-        });
-      }
-
-      if (response.status === 408 || response.status === 504) {
-        return res.status(504).json({
-          success: false,
-          message: "AI request timed out. Please try again.",
-        });
-      }
-
-      if (response.status >= 500) {
-        return res.status(503).json({
-          success: false,
-          message: "AI service is temporarily unavailable.",
-        });
-      }
-
-      return res.status(502).json({
-        success: false,
-        message: apiMessage,
-      });
-    }
-
-    // 6. Extract generated content
-    const generatedText = data.choices?.[0]?.message?.content?.trim();
-
-    if (!generatedText) {
-      console.error("OpenRouter returned:", data);
-
-      return res.status(502).json({
-        success: false,
-        message: "OpenRouter returned an empty response.",
-      });
-    }
-
-    // 7. Clean generated JSON
+    // 5. Clean generated JSON
     const jsonString = generatedText
       .replace(/^```(?:json)?\s*/i, "")
       .replace(/\s*```$/, "")
@@ -141,7 +56,7 @@ The JSON must contain exactly these fields:
     try {
       parsed = JSON.parse(jsonString);
     } catch (error) {
-      console.error("OpenRouter JSON parsing error:", error.message);
+      console.error("JSON parsing error:", error.message);
 
       return res.status(502).json({
         success: false,
@@ -149,7 +64,7 @@ The JSON must contain exactly these fields:
       });
     }
 
-    // 8. Validate blog fields
+    // 6. Validate generated fields
     const { title, subTitle, description, category } = parsed;
 
     if (
@@ -166,7 +81,7 @@ The JSON must contain exactly these fields:
       });
     }
 
-    // 9. Return generated blog to frontend
+    // 7. Send response to frontend
     return res.status(200).json({
       success: true,
       title,
@@ -175,21 +90,114 @@ The JSON must contain exactly these fields:
       category,
     });
   } catch (error) {
-    console.error("========== OPENROUTER ERROR ==========");
-    console.error("Name:", error?.name);
-    console.error("Message:", error?.message);
-    console.error("======================================");
+    console.error("GEMINI ERROR:", {
+      name: error?.name,
+      message: error?.message,
+      status: error?.status,
+      statusCode: error?.statusCode,
+    });
 
-    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
-      return res.status(504).json({
-        success: false,
-        message: "AI request timed out. Please try again.",
-      });
+    const status = error?.status || error?.statusCode || 500;
+    const message = error?.message || "Unknown AI error";
+
+    // Invalid / missing API key (do not expose the key or raw error text)
+    if (
+      status === 401 ||
+      status === 403 ||
+      message.includes("API_KEY_INVALID") ||
+      message.includes("API key") ||
+      message.includes("authentication")
+    ) {
+      return res
+        .status(401)
+        .json({ success: false, message: "Invalid Gemini API key" });
     }
 
-    return res.status(500).json({
-      success: false,
-      message: "AI generation failed. Please try again.",
-    });
+    // Permission denied
+    if (
+      status === 403 ||
+      message.includes("permission") ||
+      message.includes("PERMISSION_DENIED")
+    ) {
+      return res
+        .status(403)
+        .json({
+          success: false,
+          message: "AI service permission denied.",
+        });
+    }
+
+    // Model not found / not available
+    if (
+      status === 404 ||
+      (message.includes("model") && message.includes("not found"))
+    ) {
+      return res
+        .status(503)
+        .json({
+          success: false,
+          message: "AI model is not available. Please try again later.",
+        });
+    }
+
+    // Quota exceeded / rate limited (HTTP 429)
+    if (
+      status === 429 ||
+      message.includes("QUOTA_EXCEEDED") ||
+      message.includes("quota")
+    ) {
+      return res
+        .status(429)
+        .json({
+          success: false,
+          message: "AI quota exceeded. Try again later.",
+        });
+    }
+
+    // Service unavailable / temporary
+    if (
+      status === 503 ||
+      message.includes("UNAVAILABLE") ||
+      message.includes("high demand") ||
+      message.includes("overloaded")
+    ) {
+      return res
+        .status(503)
+        .json({
+          success: false,
+          message: "AI service is temporarily unavailable. Please try again later.",
+        });
+    }
+
+    // Request timeout
+    if (status === 408 || status === 504) {
+      return res
+        .status(504)
+        .json({
+          success: false,
+          message: "AI request timed out. Please try again.",
+        });
+    }
+
+    // Network failure / request timeout (SDK error with no HTTP status)
+    if (status === 500) {
+      const isNetworkOrTimeout = /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ESOCKETTIMEOUT|network|timeout/i.test(message);
+      if (isNetworkOrTimeout) {
+        return res
+          .status(503)
+          .json({
+            success: false,
+            message: "Unable to reach the AI service. Please check your network and try again.",
+          });
+      }
+    }
+
+    // Unexpected / generic failure: do not leak internal details
+    return res
+      .status(500)
+      .json({
+        success: false,
+        message: "AI generation failed. Please try again.",
+      });
   }
 };
