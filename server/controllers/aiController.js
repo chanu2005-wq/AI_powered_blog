@@ -1,12 +1,12 @@
 import { GoogleGenAI } from "@google/genai";
 
-// Generation config for Gemini 4 Hydrogen.
+// Generation config for Gemini 3.8 Flash.
 //
-// Notes from the official Gemini 4 Hydrogen documentation:
-// - Hydrogen ignores custom temperature / topP / topK sampling values.
-// - thinking_budget and thinking_level="MINIMAL" return HTTP 400.
-// - Supported thinking levels: LOW, MEDIUM, HIGH (default), XHIGH.
-// - maxOutputTokens caps the output (thinking + final response) for the request.
+// Notes from the official Gemini 3.8 Flash documentation:
+// - Supported thinking levels: LOW, MEDIUM, HIGH.
+// - Do not use thinking_level="MINIMAL" (unsupported).
+// - Do not use thinking_budget (unsupported parameter).
+// - Avoid unsupported custom sampling settings (temperature/topP/topK ignored).
 const GENERATION_CONFIG = {
   maxOutputTokens: 8192,
   thinkingConfig: {
@@ -50,7 +50,7 @@ Return ONLY a valid JSON object (no markdown, no code fences) with exactly these
 }`;
 
     const result = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+      model: "gemini-3.8-flash",
       contents: prompt,
       config: GENERATION_CONFIG,
     });
@@ -94,10 +94,22 @@ Return ONLY a valid JSON object (no markdown, no code fences) with exactly these
     const status = error.status || error.statusCode || 500;
     const message = error.message || "Unknown AI error";
 
+    // Permission errors (check before generic 401/403 below)
+    if (
+      status === 403 &&
+      (message.includes("permission") || message.includes("PERMISSION_DENIED"))
+    ) {
+      return res
+        .status(403)
+        .json({
+          success: false,
+          message: "AI service permission denied. Please check your API key permissions.",
+        });
+    }
+
     // Invalid / missing API key (do not expose the key or raw error text)
     if (
       status === 401 ||
-      status === 403 ||
       message.includes("API_KEY_INVALID") ||
       message.includes("API key") ||
       message.includes("authentication")
@@ -107,7 +119,7 @@ Return ONLY a valid JSON object (no markdown, no code fences) with exactly these
         .json({ success: false, message: "Invalid Gemini API key" });
     }
 
-    // Model not available / not found
+    // Model not found / not available
     if (
       status === 404 ||
       (message.includes("model") && message.includes("not found"))
