@@ -1,11 +1,10 @@
-import { GoogleGenAI } from "@google/genai";
-
-const MODEL = "gemini-3.8-flash";
+const MODEL = "antdigital/lingdt-decision-fast-1.0:free";
 
 export const generateBlogContent = async (req, res) => {
   try {
     const { topic } = req.body;
 
+    // 1. Validate topic
     if (typeof topic !== "string" || topic.trim().length < 3) {
       return res.status(400).json({
         success: false,
@@ -13,10 +12,11 @@ export const generateBlogContent = async (req, res) => {
       });
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
+    // 2. Validate OpenRouter API key
+    const apiKey = process.env.OPENROUTER_API_KEY;
 
     if (!apiKey) {
-      console.error("GEMINI_API_KEY is missing.");
+      console.error("OPENROUTER_API_KEY is missing.");
 
       return res.status(500).json({
         success: false,
@@ -24,8 +24,7 @@ export const generateBlogContent = async (req, res) => {
       });
     }
 
-    const ai = new GoogleGenAI({ apiKey });
-
+    // 3. Prepare prompt
     const prompt = `
 You are a professional blog writer.
 
@@ -45,25 +44,93 @@ The JSON must contain exactly these fields:
 }
 `;
 
-    // Gemini 3.8 Flash through the Interactions API
-    const interaction = await ai.interactions.create({
-      model: MODEL,
-      input: prompt,
-    });
+    // 4. Call OpenRouter API
+    const response = await fetch(
+      "https://openrouter.ai/api/v1/chat/completions",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: MODEL,
+          messages: [
+            {
+              role: "user",
+              content: prompt,
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(60000),
+      },
+    );
 
-    const generatedText = (
-      interaction.output_text ||
-      interaction.outputText ||
-      ""
-    ).trim();
+    const data = await response.json();
 
-    if (!generatedText) {
+    // 5. Handle API errors
+    if (!response.ok) {
+      const apiMessage = data.error?.message || "Unknown OpenRouter API error";
+
+      console.error("OPENROUTER API ERROR:", {
+        status: response.status,
+        message: apiMessage,
+      });
+
+      if (response.status === 401) {
+        return res.status(401).json({
+          success: false,
+          message: "OpenRouter authentication failed. Check your API key.",
+        });
+      }
+
+      if (response.status === 403) {
+        return res.status(403).json({
+          success: false,
+          message: "OpenRouter API permission denied.",
+        });
+      }
+
+      if (response.status === 429) {
+        return res.status(429).json({
+          success: false,
+          message: "OpenRouter rate limit exceeded. Try again later.",
+        });
+      }
+
+      if (response.status === 408 || response.status === 504) {
+        return res.status(504).json({
+          success: false,
+          message: "AI request timed out. Please try again.",
+        });
+      }
+
+      if (response.status >= 500) {
+        return res.status(503).json({
+          success: false,
+          message: "AI service is temporarily unavailable.",
+        });
+      }
+
       return res.status(502).json({
         success: false,
-        message: "Gemini returned an empty response. Please try again.",
+        message: apiMessage,
       });
     }
 
+    // 6. Extract generated content
+    const generatedText = data.choices?.[0]?.message?.content?.trim();
+
+    if (!generatedText) {
+      console.error("OpenRouter returned:", data);
+
+      return res.status(502).json({
+        success: false,
+        message: "OpenRouter returned an empty response.",
+      });
+    }
+
+    // 7. Clean generated JSON
     const jsonString = generatedText
       .replace(/^```(?:json)?\s*/i, "")
       .replace(/\s*```$/, "")
@@ -74,14 +141,15 @@ The JSON must contain exactly these fields:
     try {
       parsed = JSON.parse(jsonString);
     } catch (error) {
-      console.error("Gemini JSON parsing error:", error.message);
+      console.error("OpenRouter JSON parsing error:", error.message);
 
       return res.status(502).json({
         success: false,
-        message: "Gemini returned an invalid response. Please try again.",
+        message: "AI returned an invalid JSON response.",
       });
     }
 
+    // 8. Validate blog fields
     const { title, subTitle, description, category } = parsed;
 
     if (
@@ -94,10 +162,11 @@ The JSON must contain exactly these fields:
     ) {
       return res.status(502).json({
         success: false,
-        message: "Gemini response is missing required blog fields.",
+        message: "AI response is missing required blog fields.",
       });
     }
 
+    // 9. Return generated blog to frontend
     return res.status(200).json({
       success: true,
       title,
@@ -106,55 +175,15 @@ The JSON must contain exactly these fields:
       category,
     });
   } catch (error) {
-    const status = Number(error?.status || error?.statusCode) || 500;
-    const message = String(error?.message || "Unknown Gemini error");
-
-    console.error("========== GEMINI API ERROR ==========");
-    console.error("Model:", MODEL);
+    console.error("========== OPENROUTER ERROR ==========");
     console.error("Name:", error?.name);
-    console.error("Status:", status);
-    console.error("Message:", message);
+    console.error("Message:", error?.message);
     console.error("======================================");
 
-    if (status === 401) {
-      return res.status(401).json({
-        success: false,
-        message: "Gemini authentication failed. Check your API key.",
-      });
-    }
-
-    if (status === 403) {
-      return res.status(403).json({
-        success: false,
-        message: "Gemini API permission denied.",
-      });
-    }
-
-    if (status === 404) {
-      return res.status(502).json({
-        success: false,
-        message: "The configured Gemini model or endpoint was not found.",
-      });
-    }
-
-    if (status === 429) {
-      return res.status(429).json({
-        success: false,
-        message: "Gemini quota or rate limit exceeded. Try again later.",
-      });
-    }
-
-    if (status === 503 || message.includes("UNAVAILABLE")) {
-      return res.status(503).json({
-        success: false,
-        message: "Gemini is temporarily overloaded. Please try again shortly.",
-      });
-    }
-
-    if (status === 504) {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
       return res.status(504).json({
         success: false,
-        message: "Gemini request timed out. Please try again.",
+        message: "AI request timed out. Please try again.",
       });
     }
 
