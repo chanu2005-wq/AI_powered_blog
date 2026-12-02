@@ -1,12 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 
-// Generation config for Gemini 3.8 Flash.
-//
-// Notes from the official Gemini 3.8 Flash documentation:
-// - Supported thinking levels: LOW, MEDIUM, HIGH.
-// - Do not use thinking_level="MINIMAL" (unsupported).
-// - Do not use thinking_budget (unsupported parameter).
-// - Avoid unsupported custom sampling settings (temperature/topP/topK ignored).
+// Gemini 3.8 Flash generation configuration
 const GENERATION_CONFIG = {
   maxOutputTokens: 8192,
   thinkingConfig: {
@@ -14,172 +8,204 @@ const GENERATION_CONFIG = {
   },
 };
 
-// POST /api/ai/generate  (auth)
+// POST /api/ai/generate (authenticated)
 export const generateBlogContent = async (req, res) => {
   try {
     const { topic } = req.body;
 
-    if (!topic || topic.trim().length < 3) {
-      return res
-        .status(400)
-        .json({
-          success: false,
-          message: "Topic is required (min 3 characters)",
-        });
+    // Validate topic
+    if (typeof topic !== "string" || topic.trim().length < 3) {
+      return res.status(400).json({
+        success: false,
+        message: "Topic is required (min 3 characters).",
+      });
     }
 
-    if (!process.env.GEMINI_API_KEY) {
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "AI service is not configured (missing GEMINI_API_KEY)",
-        });
+    // Validate API key configuration
+    const apiKey = process.env.GEMINI_API_KEY;
+
+    if (!apiKey) {
+      console.error("Gemini configuration error: GEMINI_API_KEY is missing.");
+
+      return res.status(500).json({
+        success: false,
+        message: "AI service is not configured.",
+      });
     }
 
-    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    // Initialize Gemini
+    const ai = new GoogleGenAI({ apiKey });
 
-    const prompt = `You are a professional blog writer. Generate a complete, engaging blog post about: "${topic}"
+    const prompt = `You are a professional blog writer.
 
-Return ONLY a valid JSON object (no markdown, no code fences) with exactly these fields:
+Generate a complete, engaging blog post about: "${topic.trim()}"
+
+Return ONLY a valid JSON object without Markdown or code fences.
+
+The JSON must contain exactly these fields:
+
 {
   "title": "An engaging, SEO-friendly blog title",
   "subTitle": "A compelling one-line subtitle or tagline",
-  "description": "The full blog post content in HTML format using <h2>, <p>, <ul>, <li>, <strong> tags. Write at least 400 words with 4-6 sections.",
+  "description": "The full blog post content in HTML format using <h2>, <p>, <ul>, <li>, and <strong> tags. Write at least 400 words with 4-6 sections.",
   "category": "One of: Technology, Startup, Business, Lifestyle"
 }`;
 
+    // Generate content
     const result = await ai.models.generateContent({
       model: "gemini-3.8-flash",
       contents: prompt,
       config: GENERATION_CONFIG,
     });
 
-    const text = (result.text || "").trim();
+    const generatedText = (result.text || "").trim();
 
-    if (!text) {
-      return res.status(500).json({
+    // Validate generated response
+    if (!generatedText) {
+      console.error("Gemini returned an empty response.");
+
+      return res.status(502).json({
         success: false,
         message: "AI returned an empty response. Please try again.",
       });
     }
 
-    // Strip markdown code fences if model adds them
-    const jsonStr = text
-      .replace(/^```(?:json)?\n?/, "")
-      .replace(/\n?```$/, "")
+    // Remove Markdown code fences if present
+    const jsonString = generatedText
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/, "")
       .trim();
 
     let parsed;
+
     try {
-      parsed = JSON.parse(jsonStr);
-    } catch {
-      return res.status(500).json({
+      parsed = JSON.parse(jsonString);
+    } catch (parseError) {
+      console.error("Gemini JSON parsing error:", parseError.message);
+
+      return res.status(502).json({
         success: false,
-        message: "AI returned invalid JSON. Please try again.",
+        message: "AI returned an invalid response. Please try again.",
       });
     }
 
     const { title, subTitle, description, category } = parsed;
-    if (!title || !description || !category) {
-      return res.status(500).json({
+
+    // Validate required fields
+    if (
+      typeof title !== "string" ||
+      !title.trim() ||
+      typeof description !== "string" ||
+      !description.trim() ||
+      typeof category !== "string" ||
+      !category.trim()
+    ) {
+      console.error("Gemini response is missing required blog fields.");
+
+      return res.status(502).json({
         success: false,
-        message: "AI response missing required fields. Please try again.",
+        message: "AI response is missing required fields.",
       });
     }
 
-    return res.json({ success: true, title, subTitle, description, category });
+    return res.status(200).json({
+      success: true,
+      title,
+      subTitle: typeof subTitle === "string" ? subTitle : "",
+      description,
+      category,
+    });
   } catch (error) {
-    console.error("AI GENERATE ERROR:", error);
-    const status = error.status || error.statusCode || 500;
-    const message = error.message || "Unknown AI error";
+    // Log diagnostic information without exposing API credentials
+    const status = Number(error?.status || error?.statusCode) || 500;
+    const message = String(error?.message || "Unknown Gemini error");
 
-    // Permission errors (check before generic 401/403 below)
-    if (
-      status === 403 &&
-      (message.includes("permission") || message.includes("PERMISSION_DENIED"))
-    ) {
-      return res
-        .status(403)
-        .json({
-          success: false,
-          message: "AI service permission denied. Please check your API key permissions.",
-        });
-    }
+    console.error("========== GEMINI API ERROR ==========");
+    console.error("Name:", error?.name);
+    console.error("Status:", status);
+    console.error("Code:", error?.code);
+    console.error("Message:", message);
+    console.error("Cause:", error?.cause);
+    console.error("======================================");
 
-    // Invalid / missing API key (do not expose the key or raw error text)
+    const normalizedMessage = message.toLowerCase();
+
+    // Authentication errors
     if (
       status === 401 ||
       message.includes("API_KEY_INVALID") ||
-      message.includes("API key") ||
-      message.includes("authentication")
+      normalizedMessage.includes("invalid api key") ||
+      normalizedMessage.includes("authentication")
     ) {
-      return res
-        .status(401)
-        .json({ success: false, message: "Invalid Gemini API key" });
+      return res.status(401).json({
+        success: false,
+        message: "Invalid Gemini API key. Check your backend configuration.",
+      });
     }
 
-    // Model not found / not available
-    if (
-      status === 404 ||
-      (message.includes("model") && message.includes("not found"))
-    ) {
-      return res
-        .status(503)
-        .json({
-          success: false,
-          message: "AI model is not available. Please try again later.",
-        });
+    // Permission errors
+    if (status === 403 || message.includes("PERMISSION_DENIED")) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Gemini API permission denied. Check your API key permissions.",
+      });
     }
 
-    // Quota exceeded / rate limited (HTTP 429)
+    // Model errors
+    if (status === 404 || normalizedMessage.includes("model not found")) {
+      return res.status(502).json({
+        success: false,
+        message: "The configured Gemini model is unavailable.",
+      });
+    }
+
+    // Quota and rate-limit errors
     if (
       status === 429 ||
-      message.includes("QUOTA_EXCEEDED") ||
-      message.includes("quota")
+      message.includes("RESOURCE_EXHAUSTED") ||
+      normalizedMessage.includes("quota")
     ) {
-      return res
-        .status(429)
-        .json({
-          success: false,
-          message: "AI quota exceeded. Try again later.",
-        });
+      return res.status(429).json({
+        success: false,
+        message:
+          "Gemini API quota or rate limit exceeded. Please try again later.",
+      });
     }
 
-    // Service unavailable / high demand
+    // Temporary provider errors
     if (
       status === 503 ||
       message.includes("UNAVAILABLE") ||
-      message.includes("high demand") ||
-      message.includes("overloaded")
+      normalizedMessage.includes("overloaded")
     ) {
-      return res
-        .status(503)
-        .json({
-          success: false,
-          message: "AI service is temporarily unavailable due to high demand. Please try again in a moment.",
-        });
-    }
-
-    // Network failure / request timeout (SDK error with no HTTP status)
-    if (status === 500) {
-      const isNetworkOrTimeout = /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ESOCKETTIMEOUT|network|timeout/i.test(message);
-      if (isNetworkOrTimeout) {
-        return res
-          .status(503)
-          .json({
-            success: false,
-            message: "Unable to reach the AI service. Please check your network and try again.",
-          });
-      }
-    }
-
-    // Unexpected / generic failure: do not leak internal details
-    return res
-      .status(500)
-      .json({
+      return res.status(503).json({
         success: false,
-        message: "AI generation failed. Please try again.",
+        message:
+          "Gemini service is temporarily unavailable. Please try again later.",
       });
+    }
+
+    // Request timeout
+    if (status === 504 || /ETIMEDOUT|ESOCKETTIMEDOUT|timeout/i.test(message)) {
+      return res.status(504).json({
+        success: false,
+        message: "Gemini request timed out. Please try again.",
+      });
+    }
+
+    // Network errors
+    if (/ECONNREFUSED|ENOTFOUND|ECONNRESET|network/i.test(message)) {
+      return res.status(503).json({
+        success: false,
+        message: "Unable to connect to the Gemini service.",
+      });
+    }
+
+    // Unexpected error
+    return res.status(500).json({
+      success: false,
+      message: "AI generation failed. Please try again.",
+    });
   }
 };
