@@ -1,7 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
 
-// Initialize Gemini only when the function is called.
-// This avoids initializing the client before environment variables load.
 async function main(prompt) {
   const apiKey = process.env.GEMINI_API_KEY;
 
@@ -15,18 +13,16 @@ async function main(prompt) {
 
   const ai = new GoogleGenAI({ apiKey });
 
-  const response = await ai.models.generateContent({
+  const interaction = await ai.interactions.create({
     model: "gemini-3.8-flash",
-    contents: prompt,
-    config: {
-      maxOutputTokens: 8192,
-      thinkingConfig: {
-        thinkingLevel: "HIGH",
-      },
-    },
+    input: prompt,
   });
 
-  const generatedText = response.text?.trim();
+  const generatedText = (
+    interaction.output_text ||
+    interaction.outputText ||
+    ""
+  ).trim();
 
   if (!generatedText) {
     throw new Error("Gemini returned an empty response.");
